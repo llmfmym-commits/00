@@ -1,1 +1,212 @@
+name: Build CHAPARD APK
 
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: "Optional: exact ZIP filename in the repository root. Leave empty to auto-select the newest version."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chapard-apk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Select ZIP, verify fixes, test and build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select newest project ZIP and extract safely
+        id: source
+        shell: bash
+        env:
+          REQUESTED_ZIP: ${{ github.event.inputs.zip_file }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          repo = Path.cwd().resolve()
+          candidates = [p for p in repo.glob("*.zip") if p.is_file()]
+          if not candidates:
+              raise SystemExit("ERROR: No ZIP project was found in the repository root.")
+
+          requested = (os.environ.get("REQUESTED_ZIP") or "").strip()
+          if requested:
+              requested_path = (repo / requested).resolve()
+              if requested_path.parent != repo or not requested_path.is_file() or requested_path.suffix.lower() != ".zip":
+                  raise SystemExit(f"ERROR: The requested ZIP is not a valid root-level ZIP: {requested}")
+              selected = requested_path
+              print(f"Manual ZIP selection: {selected.name}")
+          else:
+              def last_commit_time(path):
+                  result = subprocess.run(
+                      ["git", "log", "-1", "--format=%ct", "--", path.name],
+                      text=True, capture_output=True, check=False
+                  )
+                  try:
+                      return int(result.stdout.strip() or "0")
+                  except ValueError:
+                      return 0
+
+              def version_key(path):
+                  stem = path.stem.lower()
+                  match = re.search(
+                      r"(?<!\d)(\d+(?:\.\d+){1,2})(?:[-_. ]?(alpha|beta|rc)[-_. ]?(\d+))?",
+                      stem,
+                      re.IGNORECASE,
+                  )
+                  if not match:
+                      core = (0, 0, 0)
+                      pre_rank, pre_number = (0, 0)
+                  else:
+                      nums = [int(x) for x in match.group(1).split(".")]
+                      core = tuple((nums + [0, 0, 0])[:3])
+                      pre = (match.group(2) or "stable").lower()
+                      pre_rank = {"alpha": 1, "beta": 2, "rc": 3, "stable": 4}[pre]
+                      pre_number = int(match.group(3) or "0")
+                  build_numbers = [int(x) for x in re.findall(r"(?:buildfix|fixed|patch|revision|rev|v)[^0-9]*(\d+)", stem)]
+                  copy_match = re.search(r"\((\d+)\)$", stem)
+                  copy_number = int(copy_match.group(1)) if copy_match else 0
+                  return (*core, pre_rank, pre_number, max(build_numbers, default=0), copy_number)
+
+              ranked = []
+              for candidate in candidates:
+                  key = (last_commit_time(candidate), version_key(candidate), candidate.name.casefold())
+                  ranked.append((key, candidate))
+              ranked.sort(key=lambda item: item[0], reverse=True)
+              selected = ranked[0][1]
+              print("ZIP candidates (newest first):")
+              for key, candidate in ranked:
+                  print(f"  {candidate.name} | commit={key[0]} | version-key={key[1]}")
+              print(f"Auto-selected ZIP: {selected.name}")
+
+          extract_dir = repo / "_chapard_source"
+          if extract_dir.exists():
+              shutil.rmtree(extract_dir)
+          extract_dir.mkdir(parents=True)
+
+          with zipfile.ZipFile(selected, "r") as archive:
+              bad_entry = archive.testzip()
+              if bad_entry:
+                  raise SystemExit(f"ERROR: ZIP integrity check failed at: {bad_entry}")
+              base = extract_dir.resolve()
+              for info in archive.infolist():
+                  destination = (extract_dir / info.filename).resolve()
+                  if destination != base and base not in destination.parents:
+                      raise SystemExit(f"ERROR: Unsafe path in ZIP: {info.filename}")
+              archive.extractall(extract_dir)
+
+          project_roots = []
+          for settings in list(extract_dir.rglob("settings.gradle.kts")) + list(extract_dir.rglob("settings.gradle")):
+              candidate = settings.parent
+              if (candidate / "app" / "build.gradle.kts").is_file() or (candidate / "app" / "build.gradle").is_file():
+                  project_roots.append(candidate)
+          project_roots = sorted(set(project_roots), key=lambda p: (len(p.parts), str(p)))
+          if not project_roots:
+              raise SystemExit("ERROR: The selected ZIP does not contain a valid Android Gradle project.")
+          if len(project_roots) > 1 and len(project_roots[0].parts) == len(project_roots[1].parts):
+              raise SystemExit("ERROR: More than one project root was found in the ZIP; package one project per archive.")
+          project_dir = project_roots[0]
+
+          output = Path(os.environ["GITHUB_OUTPUT"])
+          with output.open("a", encoding="utf-8") as handle:
+              handle.write(f"selected_zip={selected.name}\n")
+              handle.write(f"project_dir={project_dir}\n")
+          print(f"Gradle project directory: {project_dir}")
+          PY
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses and install API 37
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;37.0.0"
+
+      - name: Set up Gradle 9.7.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.7.0'
+          cache-provider: basic
+
+      - name: Verify selected source contains the required fixes
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f settings.gradle.kts -o -f settings.gradle
+          test -f app/build.gradle.kts -o -f app/build.gradle
+          grep -Eq 'compileSdk[[:space:]]*=[[:space:]]*37' app/build.gradle.kts
+          grep -Fq 'import androidx.room.migration.Migration' app/src/main/java/ir/offlineconnect/app/data/OfflineConnectDatabase.kt
+          grep -Fq 'DocumentsContract.Document.MIME_TYPE_DIR else mime' app/src/main/java/ir/offlineconnect/app/files/LocalFileManagerRepository.kt
+          grep -Fq 'import io.ktor.websocket.close' app/src/main/java/ir/offlineconnect/app/network/LocalRoomServer.kt
+          grep -Fq 'x509Certificate.checkValidity()' app/src/main/java/ir/offlineconnect/app/network/RoomTlsIdentity.kt
+          echo "Verified source ZIP: ${{ steps.source.outputs.selected_zip }}"
+          java --version
+          gradle --version
+
+      - name: Run unit tests and build debug APK
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f gradle/wrapper/gradle-wrapper.jar ]]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            echo "Gradle wrapper JAR is absent; using Gradle 9.7.0 installed by setup-gradle."
+            GRADLE_CMD="gradle"
+          fi
+          "$GRADLE_CMD" --no-daemon --stacktrace :app:testDebugUnitTest
+          "$GRADLE_CMD" --no-daemon --stacktrace :app:assembleDebug
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: CHAPARD-debug-${{ github.run_number }}
+          path: ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## CHAPARD Android build"
+            echo "- Selected ZIP: \`${{ steps.source.outputs.selected_zip || 'not selected' }}\`"
+            echo "- Project directory: \`${{ steps.source.outputs.project_dir || 'not extracted' }}\`"
+            echo "- Gradle: 9.7.0"
+            echo "- Java: 17"
+            echo "- Android compile SDK: 37"
+          } >> "$GITHUB_STEP_SUMMARY"
